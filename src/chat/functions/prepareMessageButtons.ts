@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import Debug from 'debug';
+
 import * as loader from '../../loader';
 import { WPPError } from '../../util';
 import { websocket } from '../../whatsapp';
@@ -22,7 +24,9 @@ import { wrapModuleFunction } from '../../whatsapp/exportModule';
 import {
   createFanoutMsgStanza,
   createMsgProtobuf,
+  deprecatedSendStanzaAndReturnAck,
   encodeMaybeMediaType,
+  encryptAndSendSenderKeyMsg,
   getABPropConfigValue,
   mediaTypeFromProtobuf,
   typeAttributeFromProtobuf,
@@ -33,6 +37,18 @@ import {
   createNativeFlowButtons,
   MessageButtonsTypes,
 } from './createNativeFlowButtons';
+import {
+  applyGroupListStanza,
+  applyNativeFlowBiz,
+  detectCarousel,
+  detectList,
+  detectNativeFlow,
+  NativeFlowBizExperiment,
+  summarizeBiz,
+  unwrapKnownMessage,
+} from './nativeFlowBiz';
+
+const debug = Debug('WA-JS:native-flow');
 
 export type { MessageButtonsTypes } from './createNativeFlowButtons';
 
@@ -49,6 +65,11 @@ export interface MessageButtonsOptions {
    * Footer text for buttons
    */
   footer?: string;
+  /**
+   * Experimental variations of the `<biz>` node sent with the buttons, only
+   * to test what WhatsApp accepts. Not validated; leave undefined in production.
+   */
+  experimentalNativeFlowBiz?: NativeFlowBizExperiment;
 }
 
 /**
@@ -89,6 +110,10 @@ export function prepareMessageButtons<T extends RawMessage>(
   };
 
   message.nativeFlowName = nativeFlow.name;
+  if (options.experimentalNativeFlowBiz) {
+    (message as any).nativeFlowBizExperiment =
+      options.experimentalNativeFlowBiz;
+  }
   message.interactivePayload = {
     buttons: nativeFlow.buttons,
     messageVersion: 1,
@@ -110,6 +135,82 @@ function getInteractiveHeaderMediaType(
     default:
       return undefined;
   }
+}
+
+/**
+ * Completes the `<biz>` node of an initial Native Flow / carousel stanza and
+ * logs a sanitized summary (when the `WA-JS:native-flow` debug is enabled).
+ */
+function completeNativeFlowBiz(
+  content: unknown,
+  proto: any,
+  record: any,
+  chatWid: any,
+  via: string
+): boolean {
+  const experiment: NativeFlowBizExperiment | undefined =
+    record?.data?.nativeFlowBizExperiment ?? record?.nativeFlowBizExperiment;
+  const carousel = detectCarousel(proto);
+  const nativeFlow =
+    detectNativeFlow(proto) ||
+    (carousel ? { kind: 'interactive' as const, path: carousel.path } : null);
+
+  if (nativeFlow) {
+    const result = applyNativeFlowBiz(
+      content,
+      nativeFlow.kind,
+      (tag, attrs, c) => websocket.smax(tag, attrs, c),
+      experiment
+    );
+    let isGroup = false;
+    try {
+      isGroup = Boolean((chatWid ?? record?.data?.to)?.isGroup?.());
+    } catch {
+      // diagnostics only
+    }
+    debug(
+      'native_flow via=%s group=%s addon=%s wrappers=%s result=%s experiment=%s envelope=%s',
+      via,
+      isGroup,
+      nativeFlow.kind,
+      nativeFlow.path.join('>') || '-',
+      result,
+      experiment ? JSON.stringify(experiment) : '-',
+      summarizeBiz(content)
+    );
+    return true;
+  }
+
+  if (experiment) {
+    // Field names only (no values), to find where the experiment is lost
+    const { message, path } = unwrapKnownMessage(proto);
+    debug(
+      'native_flow experiment set but not detected: proto=%s wrappers=%s message=%s interactive=%s',
+      Object.keys(proto || {}).join(','),
+      path.join('>') || '-',
+      Object.keys(message || {}).join(','),
+      Object.keys(message?.interactiveMessage || {}).join(',')
+    );
+  }
+
+  return false;
+}
+
+// Group messages sent with a sender key do not go through
+// `createFanoutMsgStanza`: WhatsApp builds the stanza inside
+// `encryptAndSendSenderKeyMsg` and sends it right away. The context is kept
+// only while that function runs, keyed by destination and message id so concurrent
+// sends cannot apply another message's envelope.
+const pendingGroupSends = new Map<
+  string,
+  { proto: any; record: any; kind: 'native-flow' | 'list' }
+>();
+
+function groupSendKey(id: any, to: any): string | undefined {
+  const messageId = typeof id === 'string' ? id : id?.id;
+  const destination = to?.toString();
+  if (typeof messageId !== 'string' || !messageId || !destination) return;
+  return JSON.stringify([destination, messageId]);
 }
 
 loader.onFullReady(() => {
@@ -291,12 +392,21 @@ loader.onFullReady(() => {
       }
     }
 
+    const content =
+      (node.content as websocket.WapNode[]) || (node as any).stanza?.content;
+
     if (!buttonNode) {
+      // Initial Native Flow and carousel messages (responses and legacy are not matched)
+      const record: any = namedParams ? namedParams.msgRecord : args[0];
+      completeNativeFlowBiz(
+        content,
+        proto,
+        record,
+        namedParams?.chatId,
+        'fanout'
+      );
       return node;
     }
-
-    const content =
-      (node.content as websocket.WapNode[]) || (node as any).stanza.content;
 
     let bizNode = content.find((c) => c.tag === 'biz');
 
@@ -318,6 +428,75 @@ loader.onFullReady(() => {
     }
 
     return node;
+  });
+
+  wrapModuleFunction(encryptAndSendSenderKeyMsg, async (func, ...wrapArgs) => {
+    const args: any[] = wrapArgs;
+    // The protobuf is the 2nd argument in current WhatsApp versions and the 3rd
+    // in older ones
+    const proto = [args[1], args[2]].find(
+      (p) => p && (detectNativeFlow(p) || detectCarousel(p) || detectList(p))
+    );
+
+    if (!proto) {
+      return (func as (...a: any[]) => any)(...args);
+    }
+
+    const record = args[0];
+    const data = record?.data ?? record;
+    const key = groupSendKey(data?.id, data?.to ?? data?.id?.remote);
+    if (!key) {
+      debug('native_flow sender-key missing message correlation key');
+      return (func as (...a: any[]) => any)(...args);
+    }
+    const context = {
+      proto,
+      record,
+      kind: detectList(proto) ? ('list' as const) : ('native-flow' as const),
+    };
+    pendingGroupSends.set(key, context);
+
+    try {
+      return await (func as (...a: any[]) => any)(...args);
+    } finally {
+      if (pendingGroupSends.get(key) === context) {
+        pendingGroupSends.delete(key);
+      }
+    }
+  });
+
+  wrapModuleFunction(deprecatedSendStanzaAndReturnAck, (func, ...args) => {
+    const stanza: any = args[0];
+    const key = groupSendKey(stanza?.attrs?.id, stanza?.attrs?.to);
+    const context = key ? pendingGroupSends.get(key) : undefined;
+
+    if (context && stanza?.tag === 'message') {
+      pendingGroupSends.delete(key!);
+      try {
+        if (context.kind === 'list') {
+          const result = applyGroupListStanza(stanza, (tag, attrs, c) =>
+            websocket.smax(tag, attrs, c)
+          );
+          debug(
+            'list via=sender-key group=true result=%s envelope=%s',
+            result,
+            summarizeBiz(stanza.content)
+          );
+        } else {
+          completeNativeFlowBiz(
+            stanza.content,
+            context.proto,
+            context.record,
+            undefined,
+            'sender-key'
+          );
+        }
+      } catch (error) {
+        debug('native_flow sender-key biz failed: %O', error);
+      }
+    }
+
+    return (func as (...a: any[]) => any)(...args);
   });
 
   wrapModuleFunction(getABPropConfigValue, (func, ...args) => {

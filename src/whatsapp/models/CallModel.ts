@@ -28,9 +28,12 @@ import {
 interface Props {
   id: string;
   peerJid: Wid;
+  groupJid?: Wid;
   offerTime: number;
   isVideo: boolean;
   isGroup: boolean;
+  isCallLink?: boolean;
+  callLinkToken?: string;
   groupCallParticipants?: any;
   canHandleLocally: boolean;
   outgoing: boolean;
